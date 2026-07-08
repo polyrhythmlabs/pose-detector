@@ -1,8 +1,9 @@
 """Numerical parity: the exported Core ML model vs its .tflite reference.
 
-The Core ML model bakes ``pixel/255`` into an image input, so we can feed *bit-identical*
-values to both sides: a random uint8 image goes to Core ML (which divides by 255 internally)
-and the same ``uint8/255`` float goes to the tflite interpreter. That isolates the FP16
+The Core ML model bakes the per-role input normalization (detector [-1,1], landmark [0,1])
+into an image input, so we can feed *bit-identical* values to both sides: a random uint8
+image goes to Core ML (which normalizes internally) and the same uint8 pushed through the
+identical ``scale * px + bias`` goes to the tflite interpreter. That isolates the FP16
 conversion error from any input-quantization noise.
 
 Two things get validated, at two tolerances:
@@ -29,11 +30,13 @@ import numpy as np
 from PIL import Image
 
 from poseml.litert import make_interpreter, run_outputs
-from poseml.models_manifest import output_map, spec_for
+from poseml.models_manifest import INPUT_RANGE, output_map, spec_for
 
 
 def compare(model_path: str, coreml_path: str, *, seeds: int, atol: float, rtol: float) -> bool:
-    out_map = output_map(spec_for(model_path).role)  # ship-outputs only
+    role = spec_for(model_path).role
+    out_map = output_map(role)  # ship-outputs only
+    scale, bias = INPUT_RANGE[role]["scale"], INPUT_RANGE[role]["bias"][0]
     mlmodel = ct.models.MLModel(coreml_path)
     itype = mlmodel.get_spec().description.input[0].type.imageType
     h, w = itype.height, itype.width
@@ -46,7 +49,8 @@ def compare(model_path: str, coreml_path: str, *, seeds: int, atol: float, rtol:
     all_ok = True
     for seed in range(seeds):
         img_u8 = np.random.default_rng(seed).integers(0, 256, (h, w, 3), dtype=np.uint8)
-        ref = run_outputs(interp, (img_u8.astype(np.float32) / 255.0)[None])  # matches baked scale
+        x = img_u8.astype(np.float32) * scale + bias  # matches the baked scale/bias exactly
+        ref = run_outputs(interp, x[None])
         pred = mlmodel.predict({"image": Image.fromarray(img_u8, "RGB")})
 
         print(f"[seed {seed}]")

@@ -6,8 +6,10 @@ Pipeline: parse .tflite -> `TfliteModule` (NHWC) -> wrap in an NCHW **image** fr
 Performance choices (see PLAN.md "Overriding priority"):
   * ML Program + FLOAT16 + ComputeUnit.ALL  -> ANE-resident, FP16 execution.
   * `ct.ImageType` input  -> the model takes a CVPixelBuffer directly (zero-copy from the
-    camera); the [0,255] -> [0,1] normalization is baked into `scale`, so Swift does no
-    per-pixel math. (MediaPipe's ImageToTensorCalculator feeds these nets in [0,1].)
+    camera); the [0,255] -> float normalization is baked into `scale`/`bias`, so Swift does
+    no per-pixel math. The range is **per role**, matching each MediaPipe graph's
+    ImageToTensorCalculator `output_tensor_float_range`: detector [-1,1]
+    (pose_detection_cpu.pbtxt), landmark [0,1] (pose_landmark_by_roi_cpu.pbtxt).
   * Outputs are renamed to something Swift-friendly, and the segmentation mask + heatmap
     heads are pruned by default (dead-code-eliminated by coremltools) since the
     latency build only needs the landmark/score/world-landmark regressions.
@@ -30,10 +32,8 @@ import coremltools as ct
 import torch
 from torch import nn
 
-from poseml.models_manifest import REPO_ROOT, output_map, spec_for
+from poseml.models_manifest import COREML_DIR, INPUT_RANGE, output_map, spec_for
 from poseml.tflite_port import build
-
-COREML_DIR = REPO_ROOT / "models" / "coreml"
 
 
 class ImageFrontEnd(nn.Module):
@@ -76,14 +76,15 @@ def convert(model_path: Path, out_path: Path, *, all_outputs: bool = False,
     with torch.no_grad():
         traced = torch.jit.trace(wrapper, example)
 
+    rng = INPUT_RANGE[spec.role]
     mlmodel = ct.convert(
         traced,
         inputs=[
             ct.ImageType(
                 name="image",
                 shape=(1, 3, h, w),
-                scale=1.0 / 255.0,   # [0,255] uint8 pixels -> [0,1], baked in
-                bias=[0.0, 0.0, 0.0],
+                scale=rng["scale"],  # uint8 pixels -> the role's float range, baked in
+                bias=rng["bias"],
                 color_layout=ct.colorlayout.RGB,
             )
         ],
@@ -99,7 +100,8 @@ def convert(model_path: Path, out_path: Path, *, all_outputs: bool = False,
     out_path.parent.mkdir(parents=True, exist_ok=True)
     mlmodel.save(str(out_path))
     print(f"saved {out_path}")
-    print(f"  input : image [1,3,{h},{w}] RGB (scale 1/255)")
+    lo, hi = rng["bias"][0], rng["bias"][0] + rng["scale"] * 255.0
+    print(f"  input : image [1,3,{h},{w}] RGB (normalized to [{lo:g},{hi:g}])")
     shapes = {graph.t(o).name: graph.t(o).shape for o in graph.outputs}
     for tname, cname in out_map:
         print(f"  output: {cname:16} <- {tname} {shapes[tname]}")

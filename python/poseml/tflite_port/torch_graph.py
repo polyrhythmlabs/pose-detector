@@ -160,7 +160,10 @@ class TfliteModule(nn.Module):
     def _resize(x, size, o) -> torch.Tensor:
         x = x.permute(0, 3, 1, 2)
         align = o["align_corners"]
-        # TF half_pixel_centers -> torch align_corners=False (default sampling grid)
+        # TF half_pixel_centers -> torch align_corners=False (default sampling grid).
+        # TF's legacy grid (both flags false) has no torch equivalent — fail loudly.
+        assert align or o["half_pixel_centers"], \
+            "RESIZE_BILINEAR with legacy TF sampling (half_pixel_centers=False) unsupported"
         y = F.interpolate(x, size=tuple(size), mode="bilinear", align_corners=align)
         return y.permute(0, 2, 3, 1)
 

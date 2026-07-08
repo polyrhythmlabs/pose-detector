@@ -1,0 +1,52 @@
+# xcodegen spec for the PoseML iOS app. Regenerate with `make ios-gen` (xcodegen must be
+# installed: `brew install xcodegen`). The generated PoseML.xcodeproj is disposable — this
+# file is the source of truth.
+name: PoseML
+options:
+  bundleIdPrefix: dev.poseml
+  deploymentTarget:
+    iOS: "17.0"
+  createIntermediateGroups: true
+
+packages:
+  PoseMLKit:
+    path: PoseMLKit
+
+targets:
+  PoseMLApp:
+    type: application
+    platform: iOS
+    sources:
+      - path: PoseMLApp/Sources
+      # Xcode compiles the .mlpackage models into bundled .mlmodelc resources.
+      # Run `make coreml` first if these are missing.
+      - path: ../models/coreml/pose_detection.mlpackage
+        buildPhase: sources
+      - path: ../models/coreml/pose_landmark_full.mlpackage
+        buildPhase: sources
+    dependencies:
+      - package: PoseMLKit
+    info:
+      path: PoseMLApp/Info.plist
+      properties:
+        NSCameraUsageDescription: PoseML runs on-device pose estimation on the live camera feed.
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        UIRequiredDeviceCapabilities: [arm64]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.poseml.app
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1"
+        CODE_SIGN_STYLE: Automatic
+        # Models are loaded by URL through PoseMLKit; no generated model classes.
+        COREML_CODEGEN_LANGUAGE: None
+        GENERATE_INFOPLIST_FILE: NO
+
+schemes:
+  PoseMLApp:
+    build:
+      targets:
+        PoseMLApp: all
+    run:
+      config: Debug

@@ -119,6 +119,11 @@ PoseML/
 - Note: 39 = 33 body + 6 auxiliary points. For a latency-first build we likely only need
   `Identity` (+ maybe `Identity_4`); **prune `Identity_2`/`Identity_3` (mask + heatmap) from the
   CoreML graph** unless a feature needs them — they're a large chunk of compute/output bandwidth.
+  ⚠️ Caveat discovered in review: MediaPipe's own pipeline **uses the heatmap** — a
+  `RefineLandmarksFromHeatmapCalculator` (kernel_size=7) sharpens landmark x/y before projection.
+  Pruning it is a deliberate latency-for-accuracy trade (documented in Phase 2/3 below); the
+  refinement is implemented in the numpy reference and kicks in when the model is exported with
+  `--all-outputs`, so the accuracy cost can be measured in Phase 5.
 
 ### Phase 1 — PyTorch parity ✅ DONE
 Approach changed after Phase 0: **every op is standard** (CONV_2D, DEPTHWISE_CONV_2D, ADD, PAD,
@@ -160,14 +165,20 @@ and `models/coreml/pose_landmark_full.mlpackage` (~6 MB each, fp16).
   folded away by coremltools' layout passes. `torch.jit.trace` with a fixed-res dummy input.
 - **Convert** (coremltools Unified API): `convert_to="mlprogram"`,
   `compute_precision=FLOAT16` (ANE), `compute_units=ALL`, `minimum_deployment_target=iOS17`.
-  - **Image input** via `ct.ImageType(scale=1/255, bias=0, color_layout=RGB)` — the model takes
-    a `CVPixelBuffer` directly and the `[0,255]→[0,1]` normalization is baked in (MediaPipe's
-    ImageToTensorCalculator feeds these nets in `[0,1]`). Swift does no per-pixel math.
+  - **Image input** via `ct.ImageType(color_layout=RGB)` with **per-role** scale/bias baked in —
+    the model takes a `CVPixelBuffer` directly and Swift does no per-pixel math. The ranges match
+    each MediaPipe graph's `ImageToTensorCalculator output_tensor_float_range`: **detector
+    `[-1,1]`** (`scale=2/255, bias=-1`; pose_detection_cpu.pbtxt) and **landmark `[0,1]`**
+    (`scale=1/255`; pose_landmark_by_roi_cpu.pbtxt). (An earlier build fed the detector `[0,1]`
+    — wrong input distribution; caught in the pre-Phase-4 review, fixed and re-exported.)
   - **Outputs renamed** for Swift: detector → `box_coords` / `box_scores`;
     landmark → `landmarks` / `pose_flag` / `world_landmarks`.
   - **Mask + heatmap pruned** by default: the front end returns only the shipping heads, so
     coremltools dead-code-eliminates `Identity_2`/`Identity_3` from the graph. `--all-outputs`
-    keeps them (adds `segmentation` / `heatmap`).
+    keeps them (adds `segmentation` / `heatmap`). **Documented accuracy trade-off:** MediaPipe
+    refines landmark x/y from the heatmap (`RefineLandmarksFromHeatmap`, kernel 7); the default
+    export skips that (latency first). The refinement is ported in `poseml.pipeline.landmarks`
+    and applied automatically when a `heatmap` output is present — measure the delta in Phase 5.
 - **Parity** feeds *bit-identical* input to both sides — a random uint8 image to Core ML
   (which divides by 255 internally) and the same `uint8/255` float to tflite — so input
   quantization is not a confound. Two tiers:
@@ -180,30 +191,63 @@ and `models/coreml/pose_landmark_full.mlpackage` (~6 MB each, fp16).
 - **Exit criteria:** ✅ `.mlpackage` for detector + landmark(full); fp32 parity exact, fp16
   within the documented budget. (ANE *placement* is confirmed on-device in Phase 5 with Instruments.)
 
-### Phase 3 — Post/pre-processing & glue (3–4 days)
-This is the real work; the nets are the easy part.
-- **Anchors**: generate the detector's SSD anchor grid (match MediaPipe's
-  `SsdAnchorsCalculatorOptions` exactly — strides, aspect ratios, counts). Precompute once,
-  ship as a constant array.
-- **Detector decode**: sigmoid scores → threshold → decode boxes/keypoints against anchors → **NMS**.
-  Implement in Swift (or Accelerate/`vDSP`). Validate against the numpy reference from Phase 2.
-- **ROI computation**: from detector keypoints, compute center, rotation, and scale; build the
-  affine crop for the landmark model (256×256, rotated). Match MediaPipe's `rect_transformation`.
-- **Landmark decode**: map normalized landmark coords back through the inverse affine into original
-  image space; apply `visibility`/`presence` sigmoids.
-- **Tracking optimization**: like MediaPipe, run the *detector only when needed* — once a pose is
-  found, derive next-frame ROI from the previous landmarks and skip the detector. Huge speedup.
-- **Exit criteria:** end-to-end Python pipeline produces correct 33-landmark overlays on test images/video.
+### Phase 3 — Post/pre-processing & glue ✅ DONE (numpy reference)
+Built the whole pre/post chain as a numpy reference under `poseml.pipeline` — the spec the
+Swift port (Phase 4) mirrors. Unit-tested piecewise (`python/tests/test_pipeline.py`, 11 tests,
+no model files needed) and validated end-to-end on a real photo (`make pose IMG=...`): the
+33-landmark skeleton lands cleanly on a person in a warrior yoga pose.
+- **`anchors.py`** — faithful port of MediaPipe `SsdAnchorsCalculator` (num_layers=5,
+  strides=[8,16,32,32,32], interpolated-scale anchor); yields exactly **2254** anchor centers.
+  Test asserts count + layout (cell centers, per-cell duplication, layer boundaries).
+- **`detector.py`** — vectorized `TensorsToDetections` decode (reverse_output_order x,y,w,h;
+  x/y/w/h_scale=224; overflow-safe sigmoid) + **weighted NMS** (score-weighted cluster mean,
+  MediaPipe's default). Tests: zero-regression recovers the anchor, scale/offset, NMS
+  averages a cluster / keeps disjoint boxes, threshold gating.
+- **`roi.py`** — `AlignmentPointsRects` + `RectTransformation`: kp0=mid-hip center,
+  kp1=full-body scale point → rotated square ROI (box_size=2·dist, ×1.25, target_angle 90°).
+  `crop_affine` builds the crop→image 2×3 (used both to `cv2.warpAffine` the 256 crop and to
+  un-project landmarks). Tests: upright-person rotation≈0, ROI center, affine round-trip.
+- **`landmarks.py`** — `landmarks[1,195]` → 33 image-space landmarks via the inverse affine;
+  z projected per MediaPipe (`z * rect.width`, image-width-normalized — comparable across
+  frames as the tracking ROI resizes); visibility/presence sigmoids; exposes aux landmarks
+  33/34 (the tracking ROI seeds) and `world_landmarks`/`pose_flag` helpers. Also ports
+  `RefineLandmarksFromHeatmap` (used when the model ships the heatmap head; see Phase 2).
+- **`run.py`** — end-to-end on one image: letterbox → Core ML detector → decode+NMS → ROI →
+  Core ML landmark → un-project → skeleton overlay. `make pose IMG=path.jpg`.
+- **Exit criteria:** ✅ correct 33-landmark overlay on a test image.
+- **Deferred to Phase 4/5:** the **detector-skip tracking loop** (derive next-frame ROI from the
+  previous frame's aux landmarks + `pose_flag`; the seeds are already exposed) — belongs with the
+  live video path; and porting this reference to Swift. Note: MediaPipe's exact ROI `scale`
+  (1.25) is the documented pose value and matched visually here; re-confirm if crops clip.
 
-### Phase 4 — iOS integration (3–5 days)
-- Swift package + minimal app: `AVCaptureSession` → `CVPixelBuffer` → CoreML (Vision or direct
-  `MLModel` with `MLFeatureProvider`).
-- Port the Phase-3 decode/NMS/ROI logic to Swift (reuse the numpy reference as the spec).
-- Use **Vision** (`VNCoreMLRequest`) for convenient pixel-buffer handling + auto orientation,
-  *or* drive `MLModel` directly for maximum control over the two-stage + tracking loop. Recommend
-  direct `MLModel` here because the two-model tracking pipeline doesn't fit Vision's one-request model cleanly.
-- Render landmarks over the camera preview (Metal or SwiftUI Canvas overlay).
-- **Exit criteria:** live pose overlay on-device.
+### Phase 4 — iOS integration ✅ code-complete (on-device visual check pending)
+Built as planned around **direct `MLModel`** (not Vision — the two-model tracking loop doesn't
+fit Vision's one-request shape, and direct control keeps compute-unit/buffer choices ours).
+
+- **`ios/PoseMLKit`** (Swift package, the pipeline): straight port of the Phase-3 numpy
+  reference — `Anchors` / `DetectorDecode` (decode + weighted NMS) / `ROI` (alignment-points
+  rect + crop affine) / `LandmarkDecode` / `Letterbox`, all in `Double` to match the reference.
+  `PixelBufferWarp` does the frame→224 letterbox and frame→256 rotated ROI crop on the GPU
+  (CoreImage, color management disabled so raw pixels flow through; models bake in their own
+  normalization — zero per-pixel CPU work). `PosePipeline` runs the two-stage loop **with
+  detector-skip tracking**: aux landmarks 33/34 + `pose_flag ≥ 0.5` seed the next frame's ROI,
+  so steady-state frames run only the landmark model; the detector re-runs on track loss.
+- **Parity harness (the #1 risk mitigation):** `make fixtures` dumps seeded input→expected JSON
+  from the numpy reference for every stage; `make ios-test` (`swift test`, runs on macOS) replays
+  them against the Swift port (anchors exact-2254, decode+NMS, ROI/affine, landmark projection,
+  letterbox geometry, sigmoid), plus pixel-level warp tests (orientation gradients catch flips)
+  and a real-model smoke test (compiles the .mlpackages, runs the full frame path).
+  `POSEML_TEST_IMAGE=person.jpg` adds a real end-to-end check incl. the tracking fast path.
+- **`ios/PoseMLApp`** (minimal SwiftUI app): `AVCaptureSession` (720p BGRA, portrait-rotated
+  buffers, `alwaysDiscardsLateVideoFrames` + synchronous inference on the camera queue = always
+  processes the freshest frame), skeleton overlay via SwiftUI `Canvas` (aspect-fill mapping
+  matching the preview layer), HUD with latency/fps/pose-flag + detector-ran indicator.
+  Project generated by **xcodegen** from `ios/project.yml` (`make ios-gen` / `make ios-build`);
+  the `.mlpackage`s build into the app as compiled `.mlmodelc` resources.
+- **Exit criteria:** live pose overlay on-device — code-complete and simulator/device builds are
+  green; needs a run on real hardware (open `ios/PoseML.xcodeproj`, set a signing team, run).
+- **Deferred to Phase 5:** landmark smoothing (MediaPipe's OneEuro/velocity filters) if the
+  overlay jitters; latency instrumentation beyond the HUD (Instruments, per-layer placement).
 
 ### Phase 5 — Optimization & benchmarking (ongoing)
 - **Measure first**: use Xcode's Core ML Instruments template + `coremltools` performance report

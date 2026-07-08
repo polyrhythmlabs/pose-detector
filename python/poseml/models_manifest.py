@@ -13,6 +13,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TFLITE_DIR = REPO_ROOT / "models" / "tflite"
+COREML_DIR = REPO_ROOT / "models" / "coreml"
 
 BUCKET = "https://storage.googleapis.com/mediapipe-assets"
 
@@ -25,6 +26,15 @@ class ModelSpec:
     role: str  # "detector" | "landmark"
     note: str = ""
 
+
+# Exported-model input contract: per-role normalization baked into the Core ML image input
+# (uint8 pixel -> scale * px + bias). Matches each MediaPipe graph's ImageToTensorCalculator
+# output_tensor_float_range: detector [-1,1] (pose_detection_cpu.pbtxt), landmark [0,1]
+# (pose_landmark_by_roi_cpu.pbtxt). Shared by the converter and the parity verifier.
+INPUT_RANGE = {
+    "detector": {"scale": 2.0 / 255.0, "bias": [-1.0, -1.0, -1.0]},  # [-1, 1]
+    "landmark": {"scale": 1.0 / 255.0, "bias": [0.0, 0.0, 0.0]},     # [0, 1]
+}
 
 # Exported-model I/O contract: tflite output tensor name -> Swift-friendly Core ML output
 # name, keyed by role. Shared by the converter (which names the outputs) and the verifier
@@ -40,7 +50,9 @@ LANDMARK_OUTPUTS = [
 ]
 LANDMARK_EXTRA_OUTPUTS = [
     ("Identity_2", "segmentation"),  # [1, 256, 256, 1] mask
-    ("Identity_3", "heatmap"),       # [1, 64, 64, 39]
+    ("Identity_3", "heatmap"),       # [1, 64, 64, 39] — MediaPipe refines landmark x/y from
+                                     # this (RefineLandmarksFromHeatmap); pruned by default
+                                     # for latency, a documented accuracy trade-off.
 ]
 
 
